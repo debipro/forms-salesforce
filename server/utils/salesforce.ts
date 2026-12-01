@@ -636,21 +636,60 @@ async function discardCreated(
 function contactPreferenceFields(
   email: string,
   phone: string | null | undefined,
+  preferredEmailValue = "Particular",
 ): Record<string, string> {
   const fields: Record<string, string> = {
     npe01__HomeEmail__c: email,
-    npe01__Preferred_Email__c: "Particular",
+    npe01__Preferred_Email__c: preferredEmailValue,
   };
   if (phone) fields.npe01__PreferredPhone__c = "Mobile";
   return fields;
 }
 
-/** Writes the donor's document number where the org's AFIP formulas read it. */
-const CONTACT_DOCUMENT_FIELDS = {
-  documentNumber: "N_de_documento__c",
-  cuit: "CUIT__c",
+/**
+ * Field names and defaults that differ between orgs. A flow built for
+ * another org passes its own schema to `findOrCreateContact` and
+ * `createDonationChain`; the others use `DEFAULT_ALTA_SCHEMA`.
+ */
+export type AltaOrgSchema = {
+  /** Value of the NPSP `npe01__Preferred_Email__c` picklist for the home email. */
+  preferredEmailValue: string;
+  /** Contact field that receives the DNI / CUIT. */
+  contactDocumentField: string;
+  /** Filled with the document only while empty; `null` if the org has no such field. */
+  contactCuitField: string | null;
+  /** Opportunity field for the document on one-time gifts; `null` to skip it. */
+  opportunityDocumentField: string | null;
+  opportunity: {
+    stageName: string;
+    /** DeveloperName of the Opportunity RecordType; `null` uses the user's default. */
+    recordTypeDeveloperName: string | null;
+    /** Must include whatever makes the org's Flow create the TuCuota charge. */
+    fields: Record<string, string>;
+  };
+  recurring: {
+    fields: Record<string, string>;
+    /** Checkbox that asks the org's Flow for a current-month Opportunity; `null` if absent. */
+    currentMonthOppField: string | null;
+  };
 };
-const OPPORTUNITY_DOCUMENT_FIELD = "CUIT__c";
+
+/** Writes the donor's document number where the org's AFIP formulas read it. */
+export const DEFAULT_ALTA_SCHEMA: AltaOrgSchema = {
+  preferredEmailValue: "Particular",
+  contactDocumentField: "N_de_documento__c",
+  contactCuitField: "CUIT__c",
+  opportunityDocumentField: "CUIT__c",
+  opportunity: {
+    stageName: ALTA_OPP_DEFAULTS.stageName,
+    recordTypeDeveloperName: ALTA_OPP_DEFAULTS.recordTypeDeveloperName,
+    fields: ALTA_OPP_DEFAULTS.fields,
+  },
+  recurring: {
+    fields: ALTA_RECURRING_DEFAULTS.fields,
+    currentMonthOppField: "Crear_oportunidad_mes_en_curso__c",
+  },
+};
 
 async function findContactByEmail(
   conn: Connection,
@@ -671,7 +710,9 @@ async function findContactByEmail(
 export async function findOrCreateContact(input: {
   personal: AltaPersonal;
   extra?: AltaExtraFields["contact"];
+  schema?: AltaOrgSchema;
 }): Promise<{ contactId: string; created: boolean }> {
+  const schema = input.schema ?? DEFAULT_ALTA_SCHEMA;
   if (!input.personal.email) {
     throw new FlowRequestError(
       "Falta el email del donante para crear el contacto.",
@@ -683,35 +724,121 @@ export async function findOrCreateContact(input: {
     if (existing) {
       return { contactId: existing, created: false };
     }
+    const contactId = await createContact(
+      conn,
+      newContactPayload(input.personal, schema, input.extra),
+    );
+    return { contactId, created: true };
+  });
+}
 
-    const payload: Record<string, unknown> = {
-      [CONTACT_FIELDS.firstName]: input.personal.firstName,
-      [CONTACT_FIELDS.lastName]: input.personal.lastName,
-      [CONTACT_FIELDS.email]: input.personal.email,
-      [CONTACT_FIELDS.phone]: input.personal.phone,
-      ...contactPreferenceFields(input.personal.email, input.personal.phone),
-    };
-    if (input.personal.birthDate) {
-      payload[CONTACT_FIELDS.birthDate] = input.personal.birthDate;
-    }
-    if (input.personal.country) {
-      payload[CONTACT_FIELDS.country] = input.personal.country;
-    }
-    if (input.personal.province) {
-      payload[CONTACT_FIELDS.province] = input.personal.province;
-    }
-    if (input.extra) Object.assign(payload, input.extra);
+function newContactPayload(
+  personal: AltaPersonal,
+  schema: AltaOrgSchema,
+  extra?: AltaExtraFields["contact"],
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    [CONTACT_FIELDS.firstName]: personal.firstName,
+    [CONTACT_FIELDS.lastName]: personal.lastName,
+    [CONTACT_FIELDS.email]: personal.email,
+    [CONTACT_FIELDS.phone]: personal.phone,
+    ...contactPreferenceFields(
+      personal.email,
+      personal.phone,
+      schema.preferredEmailValue,
+    ),
+  };
+  if (personal.birthDate) {
+    payload[CONTACT_FIELDS.birthDate] = personal.birthDate;
+  }
+  if (personal.country) {
+    payload[CONTACT_FIELDS.country] = personal.country;
+  }
+  if (personal.province) {
+    payload[CONTACT_FIELDS.province] = personal.province;
+  }
+  if (extra) Object.assign(payload, extra);
+  return payload;
+}
 
-    const result = await conn.sobject("Contact").create(payload);
-    if (!result.success || !result.id) {
+async function createContact(
+  conn: Connection,
+  payload: Record<string, unknown>,
+): Promise<string> {
+  const result = await conn.sobject("Contact").create(payload);
+  if (!result.success || !result.id) {
+    throw new FlowRequestError(
+      formatSaveFailure(result, "No se pudo crear el contacto en Salesforce"),
+    );
+  }
+  return result.id;
+}
+
+/**
+ * Matches the donor the way Cruz Roja's own form Flow does: any of the NPSP
+ * email fields, or the document number. With more than one match the
+ * donation is refused so the team can merge the Contacts, instead of
+ * guessing which one gets it. A single match is updated with the form data.
+ */
+export async function resolveContactByEmailOrDocument(input: {
+  personal: AltaPersonal;
+  documentNumber: string;
+  extra?: AltaExtraFields["contact"];
+  schema?: AltaOrgSchema;
+}): Promise<{ contactId: string; created: boolean }> {
+  const schema = input.schema ?? DEFAULT_ALTA_SCHEMA;
+  const email = escapeSoql(input.personal.email);
+  const documentNumber = escapeSoql(input.documentNumber);
+  return withSalesforceConnection(async (conn) => {
+    const matches = await conn.query<{ Id: string }>(
+      `SELECT Id FROM Contact WHERE npe01__HomeEmail__c = '${email}' OR npe01__AlternateEmail__c = '${email}' OR npe01__WorkEmail__c = '${email}' OR ${schema.contactDocumentField} = '${documentNumber}' LIMIT 2`,
+    );
+    if (matches.records.length > 1) {
       throw new FlowRequestError(
-        formatSaveFailure(
-          result,
-          "No se pudo crear el contacto en Salesforce",
-        ),
+        "Encontramos más de un registro con tu email o DNI, así que no pudimos registrar tu donación automáticamente. Escribinos y la completamos por vos.",
+        409,
       );
     }
-    return { contactId: result.id, created: true };
+
+    const existing = matches.records[0];
+    if (!existing) {
+      const contactId = await createContact(conn, {
+        ...newContactPayload(input.personal, schema, input.extra),
+        [schema.contactDocumentField]: input.documentNumber,
+      });
+      return { contactId, created: true };
+    }
+
+    const update: { Id: string; [key: string]: unknown } = {
+      Id: existing.Id,
+      [CONTACT_FIELDS.firstName]: input.personal.firstName,
+      [CONTACT_FIELDS.lastName]: input.personal.lastName,
+      [schema.contactDocumentField]: input.documentNumber,
+    };
+    if (input.personal.phone) {
+      update[CONTACT_FIELDS.phone] = input.personal.phone;
+    }
+    if (input.personal.birthDate) {
+      update[CONTACT_FIELDS.birthDate] = input.personal.birthDate;
+    }
+    const result = await conn.sobject("Contact").update(update);
+    if (!result.success) {
+      throw new FlowRequestError(
+        formatSaveFailure(result, "No se pudo actualizar el contacto en Salesforce"),
+      );
+    }
+    return { contactId: existing.Id, created: false };
+  });
+}
+
+export async function hasActiveRecurringDonation(
+  contactId: string,
+): Promise<boolean> {
+  return withSalesforceConnection(async (conn) => {
+    const result = await conn.query<{ Id: string }>(
+      `SELECT Id FROM ${FIELD_MAP.recurring.sobject} WHERE npe03__Contact__c = '${escapeSoql(contactId)}' AND npsp__Status__c = 'Active' LIMIT 1`,
+    );
+    return result.records.length > 0;
   });
 }
 
@@ -1372,19 +1499,26 @@ export async function createDonationChain(input: {
   extra?: AltaExtraFields;
   /** Override the default `StageName` for the Opportunity. */
   stageName?: string;
+  /** First installment date (`YYYY-MM-DD`) of the Recurring Donation; defaults to today. */
+  recurringStartDate?: string;
+  schema?: AltaOrgSchema;
 }): Promise<{
   opportunityId: string | null;
   recurringDonationId: string | null;
   paymentMethodId: string;
 }> {
+  const schema = input.schema ?? DEFAULT_ALTA_SCHEMA;
   return withSalesforceConnection(async (conn) => {
     const isRecurring = input.frequency === "Mensual";
     const map = FIELD_MAP;
     const today = orgToday();
 
+    const contactFields = ["AccountId", schema.contactCuitField]
+      .filter(Boolean)
+      .join(", ");
     const contact = (
-      await conn.query<{ AccountId: string | null; CUIT__c: string | null }>(
-        `SELECT AccountId, ${CONTACT_DOCUMENT_FIELDS.cuit} FROM Contact WHERE Id = '${escapeSoql(input.contactId)}' LIMIT 1`,
+      await conn.query<Record<string, string | null>>(
+        `SELECT ${contactFields} FROM Contact WHERE Id = '${escapeSoql(input.contactId)}' LIMIT 1`,
       )
     ).records[0];
     if (!contact) {
@@ -1400,9 +1534,9 @@ export async function createDonationChain(input: {
     const documentNumber = input.documentNumber?.trim() || null;
     const contactUpdate: Record<string, unknown> = { ...input.extra?.contact };
     if (documentNumber) {
-      contactUpdate[CONTACT_DOCUMENT_FIELDS.documentNumber] = documentNumber;
-      if (!contact.CUIT__c) {
-        contactUpdate[CONTACT_DOCUMENT_FIELDS.cuit] = documentNumber;
+      contactUpdate[schema.contactDocumentField] = documentNumber;
+      if (schema.contactCuitField && !contact[schema.contactCuitField]) {
+        contactUpdate[schema.contactCuitField] = documentNumber;
       }
     }
     if (Object.keys(contactUpdate).length > 0) {
@@ -1434,12 +1568,14 @@ export async function createDonationChain(input: {
         [map.recurring.paymentMethod]: paymentMethodId,
         npe03__Installment_Period__c: "Monthly",
         npe03__Date_Established__c: today.iso,
-        npsp__StartDate__c: today.iso,
-        Crear_oportunidad_mes_en_curso__c:
-          today.day >= ALTA_RECURRING_DEFAULTS.currentMonthOppFromDay &&
-          today.day <= ALTA_RECURRING_DEFAULTS.currentMonthOppToDay,
-        ...ALTA_RECURRING_DEFAULTS.fields,
+        npsp__StartDate__c: input.recurringStartDate ?? today.iso,
+        ...schema.recurring.fields,
       };
+      if (schema.recurring.currentMonthOppField) {
+        recurringPayload[schema.recurring.currentMonthOppField] =
+          today.day >= ALTA_RECURRING_DEFAULTS.currentMonthOppFromDay &&
+          today.day <= ALTA_RECURRING_DEFAULTS.currentMonthOppToDay;
+      }
       if (input.campaign) {
         recurringPayload["npe03__Recurring_Donation_Campaign__c"] =
           input.campaign;
@@ -1471,21 +1607,21 @@ export async function createDonationChain(input: {
       AccountId: accountId,
       ContactId: input.contactId,
       npsp__Primary_Contact__c: input.contactId,
-      StageName: input.stageName ?? ALTA_OPP_DEFAULTS.stageName,
+      StageName: input.stageName ?? schema.opportunity.stageName,
       CloseDate: closeDate,
       [map.opportunity.amount]: input.amount,
       [map.opportunity.paymentMethod]: paymentMethodId,
-      ...ALTA_OPP_DEFAULTS.fields,
+      ...schema.opportunity.fields,
     };
     const recordTypeId = await findOpportunityRecordTypeId(
       conn,
-      ALTA_OPP_DEFAULTS.recordTypeDeveloperName,
+      schema.opportunity.recordTypeDeveloperName,
     );
     if (recordTypeId) {
       oppPayload["RecordTypeId"] = recordTypeId;
     }
-    if (documentNumber) {
-      oppPayload[OPPORTUNITY_DOCUMENT_FIELD] = documentNumber;
+    if (documentNumber && schema.opportunityDocumentField) {
+      oppPayload[schema.opportunityDocumentField] = documentNumber;
     }
     if (input.campaign) {
       oppPayload["CampaignId"] = input.campaign;
@@ -1513,4 +1649,118 @@ export async function createDonationChain(input: {
       paymentMethodId,
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Off-site payments (Mercado Pago): the donor pays at the provider's checkout,
+// so the Opportunity is created unpaid and closed once Debi confirms it.
+// ---------------------------------------------------------------------------
+
+export type OffsiteOpportunity = {
+  id: string;
+  amount: number | null;
+  stageName: string;
+  contactId: string | null;
+};
+
+/**
+ * Creates the unpaid one-time Opportunity for an off-site payment. `fields`
+ * carries the org's platform marker (e.g. `Plataforma_de_pago__c`), which
+ * must not be the one that triggers the TuCuota charge.
+ */
+export async function createOffsiteOpportunity(input: {
+  contactId: string;
+  amount: number;
+  name: string;
+  stageName: string;
+  fields: Record<string, string>;
+  campaign?: string | null;
+}): Promise<string> {
+  return withSalesforceConnection(async (conn) => {
+    const contact = (
+      await conn.query<{ AccountId: string | null }>(
+        `SELECT AccountId FROM Contact WHERE Id = '${escapeSoql(input.contactId)}' LIMIT 1`,
+      )
+    ).records[0];
+    if (!contact?.AccountId) {
+      throw new FlowRequestError(
+        "El contacto no tiene una cuenta asociada en Salesforce.",
+      );
+    }
+
+    const payload: Record<string, unknown> = {
+      Name: input.name,
+      AccountId: contact.AccountId,
+      ContactId: input.contactId,
+      npsp__Primary_Contact__c: input.contactId,
+      StageName: input.stageName,
+      CloseDate: orgToday().iso,
+      [FIELD_MAP.opportunity.amount]: input.amount,
+      ...input.fields,
+    };
+    if (input.campaign) payload["CampaignId"] = input.campaign;
+
+    const result = await conn.sobject("Opportunity").create(payload);
+    if (!result.success || !result.id) {
+      throw new FlowRequestError(
+        formatSaveFailure(result, "No se pudo crear la oportunidad en Salesforce"),
+      );
+    }
+    return result.id;
+  });
+}
+
+export async function getOffsiteOpportunity(
+  opportunityId: string,
+): Promise<OffsiteOpportunity | null> {
+  return withSalesforceConnection(async (conn) => {
+    const record = (
+      await conn.query<{
+        Id: string;
+        Amount: number | null;
+        StageName: string;
+        npsp__Primary_Contact__c: string | null;
+      }>(
+        `SELECT Id, Amount, StageName, npsp__Primary_Contact__c FROM Opportunity WHERE Id = '${escapeSoql(opportunityId)}' LIMIT 1`,
+      )
+    ).records[0];
+    if (!record) return null;
+    return {
+      id: record.Id,
+      amount: record.Amount,
+      stageName: record.StageName,
+      contactId: record.npsp__Primary_Contact__c,
+    };
+  });
+}
+
+export async function setOpportunityStage(
+  opportunityId: string,
+  stageName: string,
+): Promise<void> {
+  return withSalesforceConnection(async (conn) => {
+    const result = await conn
+      .sobject("Opportunity")
+      .update({ Id: opportunityId, StageName: stageName });
+    if (!result.success) {
+      throw new FlowRequestError(
+        formatSaveFailure(result, "No se pudo actualizar la oportunidad"),
+      );
+    }
+  });
+}
+
+/** Removes an Opportunity whose off-site checkout could not be started. */
+export async function discardOpportunity(opportunityId: string): Promise<void> {
+  return withSalesforceConnection((conn) =>
+    discardCreated(conn, "Opportunity", [opportunityId]),
+  );
+}
+
+/** First day of next month in the org's timezone, as `YYYY-MM-DD`. */
+export function firstDayOfNextMonth(): string {
+  const today = orgToday();
+  const year = today.month === 12 ? today.year + 1 : today.year;
+  const month = today.month === 12 ? 1 : today.month + 1;
+  return `${year}-${String(month).padStart(2, "0")}-01`;
 }

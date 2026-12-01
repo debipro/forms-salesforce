@@ -146,9 +146,13 @@ async function tokenizeIfApplicable(): Promise<DebiPaymentToken | undefined> {
   return token;
 }
 
+/**
+ * Reads from the mount target (not `<html>`) so a flow can re-theme the
+ * SDK by overriding the CSS variables on any ancestor wrapper.
+ */
 function getCssVar(name: string): string {
   if (typeof window === "undefined") return "";
-  return getComputedStyle(document.documentElement)
+  return getComputedStyle(mountTarget.value ?? document.documentElement)
     .getPropertyValue(name)
     .trim();
 }

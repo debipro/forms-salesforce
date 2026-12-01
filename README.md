@@ -8,6 +8,7 @@ Salesforce de fábrica:
 |---|---|---|
 | **Alta de donante** | `/flow/alta-donante` | Wizard de 2 pasos: datos del donante y, después, monto + tarjeta/CBU + DNI. |
 | **Alta de donante (alternativo)** | `/flow/alta-donante-alternativo` | Wizard de 3 pasos con monto-primero, mostrado en formato dropdown. Sirve como segundo ejemplo de qué tan distinto puede ser un flow. |
+| **Alta de donante (estilo ONG)** | `/flow/alta-donante-ong` | Wizard de 2 pasos con el formato y los colores de la web de la organización (ejemplo basado en el formulario de Cruz Roja Argentina). Sirve de modelo para migrar un formulario que ya tenés embebido en tu web. Acepta tarjeta, CBU o Mercado Pago (checkout de Debi; si es mensual, al volver pide tarjeta o CBU para los meses siguientes). Requiere `DEBI_SECRET_KEY` y Mercado Pago conectado en la cuenta de Debi. |
 | **Actualizar donación** (autoservicio) | `/flow/actualizar-donacion/<id-de-oportunidad>` | Link que la org manda por mail a un donante para que cambie monto y/o método de pago. |
 | **Reactivá tu donación** | `/flow/gestion-donacion/<id>?mode=update-recurring` | Reactiva una donación mensual cerrada. `<id>` es el Id de `npe03__Recurring_Donation__c`. |
 | **Sumate todos los meses** | `/flow/gestion-donacion/<id>?mode=convert-to-recurring` | Pasa una donación única a mensual. `<id>` es el Id de la Opportunity. |
@@ -195,6 +196,7 @@ reutilizables.
 pages/flow/
 ├── alta-donante.vue                                  ← Alta de 2 pasos
 ├── alta-donante-alternativo.vue                      ← Alta de 3 pasos (ejemplo)
+├── alta-donante-ong.vue                              ← Alta con el estilo de la web de la ONG
 ├── actualizar-donacion/
 │   └── [oppId].vue                                   ← UI del autoservicio
 └── gestion-donacion/
@@ -203,6 +205,7 @@ pages/flow/
 server/api/flow/
 ├── alta-donante.post.ts                              ← backend del alta
 ├── alta-donante-alternativo.post.ts                  ← backend alternativo
+├── alta-donante-ong.post.ts                          ← backend del alta estilo ONG
 ├── actualizar-donacion/
 │   ├── [oppId].get.ts                                ← carga la oportunidad
 │   └── [oppId].post.ts                               ← envía cambios
@@ -336,6 +339,7 @@ ayuda de Cursor o v0 si querés).
 | Querés cambiar… | Editá |
 |---|---|
 | Color primario / fondos | `assets/css/main.css` (`--primary`, `--background`, etc.) |
+| Colores de un solo flow | el `<style scoped>` de ese `.vue` (ver `alta-donante-ong.vue`: redefine las variables dentro de un contenedor y el elemento de pago de Debi las toma) |
 | Tipografía principal | `assets/css/main.css` (`--font-sans-stack`) y el `<link>` de Google Fonts en `nuxt.config.ts` |
 | Texto / copy de un flow | el `.vue` de ese flow en `pages/flow/` |
 | Presets de monto / frecuencias | el mismo `.vue` del flow (props `presets` y `frequencies` del `<AmountStep>`) |
