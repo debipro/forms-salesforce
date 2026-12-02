@@ -8,7 +8,8 @@
     "generate": "nuxt generate",
     "preview": "nuxt preview",
     "postinstall": "nuxt prepare",
-    "typecheck": "nuxt typecheck"
+    "typecheck": "nuxt typecheck",
+    "test": "vitest run"
   },
   "dependencies": {
     "jsforce": "^3.10.14",
@@ -21,6 +22,7 @@
     "@types/node": "^22.10.0",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.0",
+    "vitest": "^5.1.2",
     "vue-tsc": "^2.2.0"
   }
 }
