@@ -28,6 +28,8 @@ export default defineNuxtConfig({
     debiSecretKey: process.env.DEBI_SECRET_KEY,
     // Optional: Salesforce Connector key for abandoned-cart mode (fs_live_* or fs_test_*)
     sfConnectorKey: process.env.SF_CONNECTOR_KEY,
+    // Optional: which preset of `server/org.config.ts` to use ("default" if empty)
+    sfOrgPreset: process.env.SF_ORG_PRESET,
     public: {
       debiPublicKey: process.env.DEBI_PUBLIC_KEY,
       // Public on purpose: donors see these in the form copy.

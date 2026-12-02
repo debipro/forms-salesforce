@@ -9,50 +9,30 @@ import {
   hasActiveRecurringDonation,
   resolveContactByEmailOrDocument,
   setOpportunityStage,
-  type AltaOrgSchema,
   type AltaPersonal,
   type OffsiteOpportunity,
 } from "~/server/utils/salesforce";
 import { createMercadoPagoSession, getDebiSession } from "~/server/utils/debi";
+import { orgPreset, type OrgConfig } from "~/server/org.config";
 import type { DebiPaymentToken } from "~/composables/useDebiClient";
 
 /**
- * Campos de la org de Cruz Roja Argentina, tomados de su Flow
- * "[TC-Form] Crear Contacto y/o Donación PACKAGE". En esa org el cobro de
- * TuCuota lo dispara `Plataforma_de_pago__c` (obligatorio en la Recurring
- * Donation), y no existen `CUIT__c` ni `Crear_oportunidad_mes_en_curso__c`.
+ * Este flow es el de Cruz Roja Argentina: usa siempre su preset, sin
+ * importar `SF_ORG_PRESET`.
  */
-const CRUZ_ROJA_SCHEMA: AltaOrgSchema = {
-  preferredEmailValue: "Personal",
-  contactDocumentField: "DNI__c",
-  contactCuitField: null,
-  opportunityDocumentField: null,
-  opportunity: {
-    stageName: "Pledged",
-    recordTypeDeveloperName: null,
-    fields: { Plataforma_de_pago__c: "TuCuota" },
-  },
-  recurring: {
-    fields: {
-      Plataforma_de_pago__c: "TuCuota",
-      npsp__Day_of_Month__c: "1",
-      npsp__RecurringType__c: "Open",
-      npsp__Status__c: "Active",
-    },
-    currentMonthOppField: null,
-  },
-};
+const ORG = orgPreset("cruz-roja");
 
-/**
- * Así registra la org sus donaciones de Mercado Pago: `Pledged` hasta que se
- * cobra, `Closed Won` después. Con esta plataforma el Flow de TuCuota no
- * genera ningún cobro.
- */
-const MERCADOPAGO_OPPORTUNITY = {
-  fields: { Plataforma_de_pago__c: "Mercadopago" },
-  pendingStage: "Pledged",
-  paidStage: "Closed Won",
-};
+/** Cómo registra la org una donación de Mercado Pago (`server/org.config.ts`). */
+function mercadoPagoConfig(): NonNullable<OrgConfig["mercadoPago"]> {
+  const config = ORG.mercadoPago;
+  if (!config) {
+    throw new FlowRequestError(
+      "Mercado Pago no está habilitado para esta organización. Elegí tarjeta o CBU.",
+      400,
+    );
+  }
+  return config;
+}
 
 /**
  * Mayúscula inicial en cada palabra y el resto en minúscula, también después
@@ -71,8 +51,9 @@ function capitalizeName(value: string): string {
 /**
  * Server endpoint for the "alta-donante-ong" flow.
  *
- * El Contact se busca por email **o** DNI, igual que el Flow de la org, y el
- * DNI recién se pide en el paso 2, así que todo pasa en el submit final.
+ * El Contact se busca por email **o** DNI, y el DNI recién se pide en el
+ * paso 2, así que todo pasa en el submit final. Los campos propios de la org
+ * salen del preset `cruz-roja` de `server/org.config.ts`.
  *
  *   `stage: "finalize"` — tarjeta o CBU.
  *     1. Busca el Contact: ninguno → lo crea; uno → lo actualiza; más de
@@ -148,7 +129,7 @@ function invalidToken(token: DebiPaymentToken | undefined): boolean {
   return !token?.id || !token?.type;
 }
 
-/** Pasos 1 y 2 del Flow de la org: resolver el Contact y no duplicar la mensual. */
+/** Resuelve el Contact y no deja duplicar la mensual. */
 async function resolveDonor(body: DonorFields): Promise<string> {
   const p = body.personal;
   const { contactId } = await resolveContactByEmailOrDocument({
@@ -159,7 +140,7 @@ async function resolveDonor(body: DonorFields): Promise<string> {
     },
     documentNumber: body.dni.trim(),
     extra: { LeadSource: "Web" },
-    schema: CRUZ_ROJA_SCHEMA,
+    org: ORG,
   });
 
   if (
@@ -211,6 +192,7 @@ async function verifyMercadoPagoReturn(
 }
 
 async function startMercadoPago(event: H3Event, body: MercadoPagoBody) {
+  const mercadoPago = mercadoPagoConfig();
   const contactId = await resolveDonor(body);
   const monthly = body.frequency === "Mensual";
   const firstName = capitalizeName(body.personal.firstName);
@@ -220,8 +202,8 @@ async function startMercadoPago(event: H3Event, body: MercadoPagoBody) {
     contactId,
     amount: body.amount,
     name: `${firstName} ${lastName} - Donación Mercado Pago`,
-    stageName: MERCADOPAGO_OPPORTUNITY.pendingStage,
-    fields: MERCADOPAGO_OPPORTUNITY.fields,
+    stageName: mercadoPago.pendingStage,
+    fields: mercadoPago.fields,
     campaign: body.campaign ?? null,
   });
 
@@ -271,7 +253,7 @@ export default defineEventHandler(async (event) => {
         paymentMethodToken: body.paymentMethodToken,
         campaign: body.campaign ?? null,
         documentNumber: body.dni.trim(),
-        schema: CRUZ_ROJA_SCHEMA,
+        org: ORG,
       });
       return { error: false, data: result };
     }
@@ -285,11 +267,9 @@ export default defineEventHandler(async (event) => {
         body.sessionId,
         body.opportunityId,
       );
-      if (opportunity.stageName !== MERCADOPAGO_OPPORTUNITY.paidStage) {
-        await setOpportunityStage(
-          opportunity.id,
-          MERCADOPAGO_OPPORTUNITY.paidStage,
-        );
+      const { paidStage } = mercadoPagoConfig();
+      if (opportunity.stageName !== paidStage) {
+        await setOpportunityStage(opportunity.id, paidStage);
       }
       const needsRecurring =
         monthly &&
@@ -324,7 +304,7 @@ export default defineEventHandler(async (event) => {
         frequency: "Mensual",
         paymentMethodToken: body.paymentMethodToken,
         recurringStartDate: firstDayOfNextMonth(),
-        schema: CRUZ_ROJA_SCHEMA,
+        org: ORG,
       });
       return { error: false, data: result };
     }
