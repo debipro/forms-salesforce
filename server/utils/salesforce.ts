@@ -1,5 +1,6 @@
 import { Connection } from "jsforce";
 import type { DebiPaymentToken } from "~/composables/useDebiClient";
+import { orgConfig, type OrgConfig } from "~/server/org.config";
 
 /**
  * Consumer Keys of the Salesforce Connected Apps. Production and sandbox orgs
@@ -32,10 +33,8 @@ function clientIdForLoginUrl(loginUrl: string): string {
 }
 
 
-// Default field map for NPSP-style orgs. If your Salesforce instance uses
-// non-standard API names for the recurring donation amount, the payment
-// method lookup, etc., edit the values below directly. There is no env-var
-// override on purpose: customers customize by editing this file.
+// Field map for NPSP-style orgs. Field names that change between orgs live
+// in `server/org.config.ts`; the rest are NPSP / TCPagos package fields.
 type OpportunityFieldMap = {
   amount: string;
   paymentMethod: string;
@@ -53,18 +52,20 @@ export type SalesforceFieldMap = {
   recurring: RecurringFieldMap;
 };
 
-const FIELD_MAP: SalesforceFieldMap = {
-  opportunity: {
-    amount: "Amount",
-    paymentMethod: "TCPagos__payment_method__c",
-    recurringLookup: "npe03__Recurring_Donation__c",
-  },
-  recurring: {
-    sobject: "npe03__Recurring_Donation__c",
-    amount: "npe03__Amount__c",
-    paymentMethod: "Metodo_de_Pago__c",
-  },
-};
+function fieldMap(org: OrgConfig = orgConfig()): SalesforceFieldMap {
+  return {
+    opportunity: {
+      amount: "Amount",
+      paymentMethod: "TCPagos__payment_method__c",
+      recurringLookup: "npe03__Recurring_Donation__c",
+    },
+    recurring: {
+      sobject: "npe03__Recurring_Donation__c",
+      amount: "npe03__Amount__c",
+      paymentMethod: org.recurring.paymentMethodField,
+    },
+  };
+}
 
 export type FlowRecord = {
   opportunityId: string;
@@ -340,7 +341,7 @@ async function loadFlowRecord(
 
 export async function getFlowRecord(oppId: string): Promise<FlowRecord> {
   return withSalesforceConnection((conn) =>
-    loadFlowRecord(conn, FIELD_MAP, oppId),
+    loadFlowRecord(conn, fieldMap(), oppId),
   );
 }
 
@@ -472,7 +473,7 @@ export async function submitFlow(input: {
       }
       record = input.record;
     } else {
-      record = await loadFlowRecord(conn, FIELD_MAP, safeOpp);
+      record = await loadFlowRecord(conn, fieldMap(), safeOpp);
     }
 
     const token = input.paymentMethodToken;
@@ -495,7 +496,7 @@ export async function submitFlow(input: {
 
     const recurringUpdated = await updateOpportunityAndRecurring(
       conn,
-      FIELD_MAP,
+      fieldMap(),
       record,
       input.amount,
       salesforcePaymentMethodId,
@@ -511,7 +512,7 @@ export async function submitFlow(input: {
 // ---------------------------------------------------------------------------
 
 /**
- * Contact field map — kept in this file (not in `FIELD_MAP`) because most
+ * Contact field map — kept in this file (not in `fieldMap()`) because most
  * orgs use the standard names (`FirstName`, `LastName`, `Email`, etc.).
  * Override here if the org renamed them.
  */
@@ -524,53 +525,6 @@ const CONTACT_FIELDS = {
   country: "MailingCountry",
   province: "MailingState",
 } as const;
-
-/**
- * Opportunity defaults for new altas. `StageName` is required by Salesforce
- * on every Opportunity insert. Override the constants in this section to
- * match your sales process.
- *
- * `procesador_de_pagos__c = "TuCuota"` is what makes the org's Flow create
- * the `TCPagos__Pago__c` charge; without it the Opportunity is never billed.
- */
-const ALTA_OPP_DEFAULTS = {
-  stageName: "Pledged",
-  /** DeveloperName of the Opportunity RecordType; `null` uses the user's default. */
-  recordTypeDeveloperName: "General" as string | null,
-  /** Charges created after this day of the month move to the 1st of next month. */
-  lastChargeDayOfMonth: 25,
-  fields: { procesador_de_pagos__c: "TuCuota" } as Record<string, string>,
-};
-
-/**
- * Recurring Donation defaults. The org's validation rule requires day 1 when
- * the processor is TuCuota.
- */
-const ALTA_RECURRING_DEFAULTS = {
-  fields: {
-    Procesador_de_pagos__c: "TuCuota",
-    npsp__Day_of_Month__c: "1",
-    npsp__RecurringType__c: "Open",
-    npsp__Status__c: "Active",
-  } as Record<string, string>,
-  /** The org's Flow creates the current-month Opportunity only between these days. */
-  currentMonthOppFromDay: 2,
-  currentMonthOppToDay: 20,
-};
-
-/**
- * Written when a closed Recurring Donation goes back to Active. The org's
- * validation rules require a reactivation type, plus date and office for
- * Argentina. Fields missing from the org are skipped (see
- * `existingRecurringFields`), so orgs without them keep working.
- */
-const REACTIVATION_DEFAULTS = {
-  fields: {
-    Tipo_de_reactivacion__c: "Recupero",
-    Sede_que_reactiva__c: "Oficina Nacional",
-  } as Record<string, string>,
-  dateField: "Fecha_de_la_reactivaci_n__c",
-};
 
 /**
  * In multi-currency orgs Salesforce rejects linking an Opportunity to a
@@ -599,7 +553,7 @@ async function existingRecurringFields(
   names: string[],
 ): Promise<string[]> {
   if (!recurringFieldNames) {
-    const described = await conn.sobject(FIELD_MAP.recurring.sobject).describe();
+    const described = await conn.sobject(fieldMap().recurring.sobject).describe();
     recurringFieldNames = new Set(described.fields.map((f) => f.name));
   }
   return names.filter((name) => recurringFieldNames!.has(name));
@@ -636,60 +590,15 @@ async function discardCreated(
 function contactPreferenceFields(
   email: string,
   phone: string | null | undefined,
-  preferredEmailValue = "Particular",
+  org: OrgConfig = orgConfig(),
 ): Record<string, string> {
   const fields: Record<string, string> = {
     npe01__HomeEmail__c: email,
-    npe01__Preferred_Email__c: preferredEmailValue,
+    npe01__Preferred_Email__c: org.contact.preferredEmailValue,
   };
   if (phone) fields.npe01__PreferredPhone__c = "Mobile";
   return fields;
 }
-
-/**
- * Field names and defaults that differ between orgs. A flow built for
- * another org passes its own schema to `findOrCreateContact` and
- * `createDonationChain`; the others use `DEFAULT_ALTA_SCHEMA`.
- */
-export type AltaOrgSchema = {
-  /** Value of the NPSP `npe01__Preferred_Email__c` picklist for the home email. */
-  preferredEmailValue: string;
-  /** Contact field that receives the DNI / CUIT. */
-  contactDocumentField: string;
-  /** Filled with the document only while empty; `null` if the org has no such field. */
-  contactCuitField: string | null;
-  /** Opportunity field for the document on one-time gifts; `null` to skip it. */
-  opportunityDocumentField: string | null;
-  opportunity: {
-    stageName: string;
-    /** DeveloperName of the Opportunity RecordType; `null` uses the user's default. */
-    recordTypeDeveloperName: string | null;
-    /** Must include whatever makes the org's Flow create the TuCuota charge. */
-    fields: Record<string, string>;
-  };
-  recurring: {
-    fields: Record<string, string>;
-    /** Checkbox that asks the org's Flow for a current-month Opportunity; `null` if absent. */
-    currentMonthOppField: string | null;
-  };
-};
-
-/** Writes the donor's document number where the org's AFIP formulas read it. */
-export const DEFAULT_ALTA_SCHEMA: AltaOrgSchema = {
-  preferredEmailValue: "Particular",
-  contactDocumentField: "N_de_documento__c",
-  contactCuitField: "CUIT__c",
-  opportunityDocumentField: "CUIT__c",
-  opportunity: {
-    stageName: ALTA_OPP_DEFAULTS.stageName,
-    recordTypeDeveloperName: ALTA_OPP_DEFAULTS.recordTypeDeveloperName,
-    fields: ALTA_OPP_DEFAULTS.fields,
-  },
-  recurring: {
-    fields: ALTA_RECURRING_DEFAULTS.fields,
-    currentMonthOppField: "Crear_oportunidad_mes_en_curso__c",
-  },
-};
 
 async function findContactByEmail(
   conn: Connection,
@@ -710,9 +619,7 @@ async function findContactByEmail(
 export async function findOrCreateContact(input: {
   personal: AltaPersonal;
   extra?: AltaExtraFields["contact"];
-  schema?: AltaOrgSchema;
 }): Promise<{ contactId: string; created: boolean }> {
-  const schema = input.schema ?? DEFAULT_ALTA_SCHEMA;
   if (!input.personal.email) {
     throw new FlowRequestError(
       "Falta el email del donante para crear el contacto.",
@@ -726,7 +633,7 @@ export async function findOrCreateContact(input: {
     }
     const contactId = await createContact(
       conn,
-      newContactPayload(input.personal, schema, input.extra),
+      newContactPayload(input.personal, input.extra),
     );
     return { contactId, created: true };
   });
@@ -734,19 +641,15 @@ export async function findOrCreateContact(input: {
 
 function newContactPayload(
   personal: AltaPersonal,
-  schema: AltaOrgSchema,
   extra?: AltaExtraFields["contact"],
+  org: OrgConfig = orgConfig(),
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     [CONTACT_FIELDS.firstName]: personal.firstName,
     [CONTACT_FIELDS.lastName]: personal.lastName,
     [CONTACT_FIELDS.email]: personal.email,
     [CONTACT_FIELDS.phone]: personal.phone,
-    ...contactPreferenceFields(
-      personal.email,
-      personal.phone,
-      schema.preferredEmailValue,
-    ),
+    ...contactPreferenceFields(personal.email, personal.phone, org),
   };
   if (personal.birthDate) {
     payload[CONTACT_FIELDS.birthDate] = personal.birthDate;
@@ -775,23 +678,25 @@ async function createContact(
 }
 
 /**
- * Matches the donor the way Cruz Roja's own form Flow does: any of the NPSP
- * email fields, or the document number. With more than one match the
- * donation is refused so the team can merge the Contacts, instead of
- * guessing which one gets it. A single match is updated with the form data.
+ * Matches the donor by any of the NPSP email fields or the document number.
+ * With more than one match the donation is refused so the team can merge the
+ * Contacts, instead of guessing which one gets it. A single match is updated
+ * with the form data.
  */
 export async function resolveContactByEmailOrDocument(input: {
   personal: AltaPersonal;
   documentNumber: string;
   extra?: AltaExtraFields["contact"];
-  schema?: AltaOrgSchema;
+  /** Org fields to use instead of the `SF_ORG_PRESET` ones. */
+  org?: OrgConfig;
 }): Promise<{ contactId: string; created: boolean }> {
-  const schema = input.schema ?? DEFAULT_ALTA_SCHEMA;
+  const org = input.org ?? orgConfig();
+  const documentField = org.contact.documentField;
   const email = escapeSoql(input.personal.email);
   const documentNumber = escapeSoql(input.documentNumber);
   return withSalesforceConnection(async (conn) => {
     const matches = await conn.query<{ Id: string }>(
-      `SELECT Id FROM Contact WHERE npe01__HomeEmail__c = '${email}' OR npe01__AlternateEmail__c = '${email}' OR npe01__WorkEmail__c = '${email}' OR ${schema.contactDocumentField} = '${documentNumber}' LIMIT 2`,
+      `SELECT Id FROM Contact WHERE npe01__HomeEmail__c = '${email}' OR npe01__AlternateEmail__c = '${email}' OR npe01__WorkEmail__c = '${email}' OR ${documentField} = '${documentNumber}' LIMIT 2`,
     );
     if (matches.records.length > 1) {
       throw new FlowRequestError(
@@ -803,8 +708,8 @@ export async function resolveContactByEmailOrDocument(input: {
     const existing = matches.records[0];
     if (!existing) {
       const contactId = await createContact(conn, {
-        ...newContactPayload(input.personal, schema, input.extra),
-        [schema.contactDocumentField]: input.documentNumber,
+        ...newContactPayload(input.personal, input.extra, org),
+        [documentField]: input.documentNumber,
       });
       return { contactId, created: true };
     }
@@ -813,7 +718,7 @@ export async function resolveContactByEmailOrDocument(input: {
       Id: existing.Id,
       [CONTACT_FIELDS.firstName]: input.personal.firstName,
       [CONTACT_FIELDS.lastName]: input.personal.lastName,
-      [schema.contactDocumentField]: input.documentNumber,
+      [documentField]: input.documentNumber,
     };
     if (input.personal.phone) {
       update[CONTACT_FIELDS.phone] = input.personal.phone;
@@ -836,7 +741,7 @@ export async function hasActiveRecurringDonation(
 ): Promise<boolean> {
   return withSalesforceConnection(async (conn) => {
     const result = await conn.query<{ Id: string }>(
-      `SELECT Id FROM ${FIELD_MAP.recurring.sobject} WHERE npe03__Contact__c = '${escapeSoql(contactId)}' AND npsp__Status__c = 'Active' LIMIT 1`,
+      `SELECT Id FROM ${fieldMap().recurring.sobject} WHERE npe03__Contact__c = '${escapeSoql(contactId)}' AND npsp__Status__c = 'Active' LIMIT 1`,
     );
     return result.records.length > 0;
   });
@@ -863,9 +768,9 @@ function orgToday(): { iso: string; year: number; month: number; day: number } {
 }
 
 /** Today, or the 1st of next month once the month's charge window closed. */
-function altaCloseDate(): string {
+function altaCloseDate(org: OrgConfig): string {
   const today = orgToday();
-  if (today.day <= ALTA_OPP_DEFAULTS.lastChargeDayOfMonth) return today.iso;
+  if (today.day <= org.opportunity.lastChargeDayOfMonth) return today.iso;
   const year = today.month === 12 ? today.year + 1 : today.year;
   const month = today.month === 12 ? 1 : today.month + 1;
   return `${year}-${String(month).padStart(2, "0")}-01`;
@@ -924,7 +829,7 @@ export async function getUpdateRecurringRecord(
 ): Promise<UpdateRecurringRecord> {
   return withSalesforceConnection(async (conn) => {
     const safeId = escapeSoql(sanitizeOppId(rdId));
-    const map = FIELD_MAP;
+    const map = fieldMap();
 
     const rdQuery = `
       SELECT 
@@ -983,7 +888,7 @@ export async function submitUpdateRecurring(input: {
 }> {
   return withSalesforceConnection(async (conn) => {
     const safeId = sanitizeOppId(input.rdId);
-    const map = FIELD_MAP;
+    const map = fieldMap();
 
     let record = input.record;
     if (!record) {
@@ -1026,15 +931,16 @@ export async function submitUpdateRecurring(input: {
       }
 
       if (record.recurringStatus !== "Active") {
+        const reactivation = orgConfig().reactivation;
         const reactivationFields = await existingRecurringFields(conn, [
-          ...Object.keys(REACTIVATION_DEFAULTS.fields),
-          REACTIVATION_DEFAULTS.dateField,
+          ...Object.keys(reactivation.fields),
+          ...(reactivation.dateField ? [reactivation.dateField] : []),
         ]);
         for (const field of reactivationFields) {
           updatePayload[field] =
-            field === REACTIVATION_DEFAULTS.dateField
+            field === reactivation.dateField
               ? orgToday().iso
-              : REACTIVATION_DEFAULTS.fields[field];
+              : reactivation.fields[field];
         }
       }
 
@@ -1084,7 +990,7 @@ export async function getConvertToRecurringRecord(
 ): Promise<ConvertToRecurringRecord> {
   return withSalesforceConnection(async (conn) => {
     const safeId = escapeSoql(sanitizeOppId(oppId));
-    const map = FIELD_MAP;
+    const map = fieldMap();
 
     // Try with npsp__Primary_Contact__c first, fallback to ContactId
     const baseFields = `
@@ -1182,7 +1088,7 @@ export async function submitConvertToRecurring(input: {
 }> {
   return withSalesforceConnection(async (conn) => {
     const safeOppId = sanitizeOppId(input.oppId);
-    const map = FIELD_MAP;
+    const map = fieldMap();
 
     let record = input.record;
     if (!record) {
@@ -1223,7 +1129,7 @@ export async function submitConvertToRecurring(input: {
       [map.recurring.paymentMethod]: paymentMethodId,
       npe03__Installment_Period__c: installmentPeriod,
       npe03__Date_Established__c: todayPlusDays(0),
-      ...ALTA_RECURRING_DEFAULTS.fields,
+      ...orgConfig().recurring.fields,
     };
 
     const currency = await opportunityCurrency(conn, safeOppId);
@@ -1501,19 +1407,20 @@ export async function createDonationChain(input: {
   stageName?: string;
   /** First installment date (`YYYY-MM-DD`) of the Recurring Donation; defaults to today. */
   recurringStartDate?: string;
-  schema?: AltaOrgSchema;
+  /** Org fields to use instead of the `SF_ORG_PRESET` ones. */
+  org?: OrgConfig;
 }): Promise<{
   opportunityId: string | null;
   recurringDonationId: string | null;
   paymentMethodId: string;
 }> {
-  const schema = input.schema ?? DEFAULT_ALTA_SCHEMA;
+  const org = input.org ?? orgConfig();
   return withSalesforceConnection(async (conn) => {
     const isRecurring = input.frequency === "Mensual";
-    const map = FIELD_MAP;
+    const map = fieldMap(org);
     const today = orgToday();
 
-    const contactFields = ["AccountId", schema.contactCuitField]
+    const contactFields = ["AccountId", org.contact.cuitField]
       .filter(Boolean)
       .join(", ");
     const contact = (
@@ -1534,9 +1441,9 @@ export async function createDonationChain(input: {
     const documentNumber = input.documentNumber?.trim() || null;
     const contactUpdate: Record<string, unknown> = { ...input.extra?.contact };
     if (documentNumber) {
-      contactUpdate[schema.contactDocumentField] = documentNumber;
-      if (schema.contactCuitField && !contact[schema.contactCuitField]) {
-        contactUpdate[schema.contactCuitField] = documentNumber;
+      contactUpdate[org.contact.documentField] = documentNumber;
+      if (org.contact.cuitField && !contact[org.contact.cuitField]) {
+        contactUpdate[org.contact.cuitField] = documentNumber;
       }
     }
     if (Object.keys(contactUpdate).length > 0) {
@@ -1569,12 +1476,12 @@ export async function createDonationChain(input: {
         npe03__Installment_Period__c: "Monthly",
         npe03__Date_Established__c: today.iso,
         npsp__StartDate__c: input.recurringStartDate ?? today.iso,
-        ...schema.recurring.fields,
+        ...org.recurring.fields,
       };
-      if (schema.recurring.currentMonthOppField) {
-        recurringPayload[schema.recurring.currentMonthOppField] =
-          today.day >= ALTA_RECURRING_DEFAULTS.currentMonthOppFromDay &&
-          today.day <= ALTA_RECURRING_DEFAULTS.currentMonthOppToDay;
+      const currentMonth = org.recurring.currentMonthOpportunity;
+      if (currentMonth) {
+        recurringPayload[currentMonth.field] =
+          today.day >= currentMonth.fromDay && today.day <= currentMonth.toDay;
       }
       if (input.campaign) {
         recurringPayload["npe03__Recurring_Donation_Campaign__c"] =
@@ -1601,27 +1508,27 @@ export async function createDonationChain(input: {
       };
     }
 
-    const closeDate = altaCloseDate();
+    const closeDate = altaCloseDate(org);
     const oppPayload: Record<string, unknown> = {
       Name: `Donación única - ${closeDate}`,
       AccountId: accountId,
       ContactId: input.contactId,
       npsp__Primary_Contact__c: input.contactId,
-      StageName: input.stageName ?? schema.opportunity.stageName,
+      StageName: input.stageName ?? org.opportunity.stageName,
       CloseDate: closeDate,
       [map.opportunity.amount]: input.amount,
       [map.opportunity.paymentMethod]: paymentMethodId,
-      ...schema.opportunity.fields,
+      ...org.opportunity.fields,
     };
     const recordTypeId = await findOpportunityRecordTypeId(
       conn,
-      schema.opportunity.recordTypeDeveloperName,
+      org.opportunity.recordTypeDeveloperName,
     );
     if (recordTypeId) {
       oppPayload["RecordTypeId"] = recordTypeId;
     }
-    if (documentNumber && schema.opportunityDocumentField) {
-      oppPayload[schema.opportunityDocumentField] = documentNumber;
+    if (documentNumber && org.opportunity.documentField) {
+      oppPayload[org.opportunity.documentField] = documentNumber;
     }
     if (input.campaign) {
       oppPayload["CampaignId"] = input.campaign;
@@ -1695,7 +1602,7 @@ export async function createOffsiteOpportunity(input: {
       npsp__Primary_Contact__c: input.contactId,
       StageName: input.stageName,
       CloseDate: orgToday().iso,
-      [FIELD_MAP.opportunity.amount]: input.amount,
+      [fieldMap().opportunity.amount]: input.amount,
       ...input.fields,
     };
     if (input.campaign) payload["CampaignId"] = input.campaign;

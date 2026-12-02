@@ -234,6 +234,7 @@ components/
     └── FieldCheckbox.vue
 
 server/utils/salesforce.ts                            ← jsforce + lógica de SF
+server/org.config.ts                                  ← campos propios de tu Salesforce
 ```
 
 ### ¿Cómo se arma un flow nuevo?
@@ -332,9 +333,8 @@ Dos opciones:
 
 ## 5) Personalización rápida
 
-Todo se cambia editando archivos. No hay archivo de configuración ni
-JSON especial: si querés cambiar algo, abrí el `.vue` o el `.css` (con
-ayuda de Cursor o v0 si querés).
+Todo se cambia editando archivos: abrí el `.vue`, el `.css` o
+`server/org.config.ts` (con ayuda de Cursor o v0 si querés).
 
 | Querés cambiar… | Editá |
 |---|---|
@@ -344,7 +344,7 @@ ayuda de Cursor o v0 si querés).
 | Texto / copy de un flow | el `.vue` de ese flow en `pages/flow/` |
 | Presets de monto / frecuencias | el mismo `.vue` del flow (props `presets` y `frequencies` del `<AmountStep>`) |
 | Campos de un step | el `.vue` del step en `components/steps/` |
-| Nombres API de campos de Salesforce | la constante `FIELD_MAP` arriba de `server/utils/salesforce.ts` |
+| Campos propios de tu Salesforce (documento, marca de cobro, etapa, Mercado Pago, reactivación) | `server/org.config.ts`: editá el preset `default`, o agregá uno y elegilo con `SF_ORG_PRESET` |
 
 ---
 
@@ -421,11 +421,15 @@ en paralelo.
 4. El back recibe el token y crea, en cadena:
    - un `TCPagos__Payment_Method__c` linkeado al Contact,
    - una `npe03__Recurring_Donation__c` si la frecuencia es Mensual
-     (con `Procesador_de_pagos__c = TuCuota` y día de cobro 1); sus
+     (con la marca de cobro de TuCuota y día de cobro 1); sus
      Opportunities las genera Salesforce,
    - o una `Opportunity` si es única vez, con la misma cuenta del
-     Contact (`AccountId`), el Payment Method y
-     `procesador_de_pagos__c = TuCuota` para que se genere el cobro.
+     Contact (`AccountId`), el Payment Method y la marca de cobro de
+     TuCuota para que se genere el cobro.
+
+   La marca de cobro y los demás campos propios de la org salen de
+   `server/org.config.ts` (en el preset `default`,
+   `Procesador_de_pagos__c = TuCuota`).
 
    El Payment Method, la Recurring Donation y la Opportunity tienen que
    compartir la cuenta del Contact; si no, el paquete de pagos rechaza
