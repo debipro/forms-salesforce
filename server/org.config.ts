@@ -123,6 +123,43 @@ const ORG_PRESETS: Record<string, OrgConfig> = {
       paidStage: "Closed Won",
     },
   },
+
+  techo: {
+    contact: {
+      preferredEmailValue: "Particular",
+      documentField: "DNI__c",
+      cuitField: null,
+    },
+    opportunity: {
+      stageName: "Pledged",
+      recordTypeDeveloperName: null,
+      documentField: null,
+      lastChargeDayOfMonth: 20,
+      fields: { procesador_de_pagos__c: "TuCuota" },
+    },
+    recurring: {
+      paymentMethodField: "Metodo_de_Pago__c",
+      fields: {
+        Procesador_de_pagos__c: "TuCuota",
+        npsp__Day_of_Month__c: "1",
+        npsp__RecurringType__c: "Open",
+        npsp__Status__c: "Active",
+      },
+      currentMonthOpportunity: {
+        field: "Crear_oportunidad_para_este_mes__c",
+        fromDay: 2,
+        toDay: 20,
+      },
+    },
+    reactivation: {
+      fields: {
+        Tipo_de_reactivacion__c: "Recupero",
+        Sede_que_reactiva__c: "Oficina Nacional",
+      },
+      dateField: "Fecha_de_la_reactivaci_n__c",
+    },
+    mercadoPago: null,
+  },
 };
 
 export function orgPreset(presetName: string): OrgConfig {

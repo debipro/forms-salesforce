@@ -315,6 +315,59 @@ describe("cruz-roja org fields", () => {
   });
 });
 
+describe("techo org fields", () => {
+  beforeEach(() => {
+    orgPreset = "techo";
+  });
+
+  it("creates a monthly alta with the TuCuota processor, the DNI and this month's Opportunity", async () => {
+    const { createDonationChain } = await loadSalesforce();
+
+    await createDonationChain({
+      contactId: "003-contact",
+      amount: 5000,
+      frequency: "Mensual",
+      paymentMethodToken: cardToken,
+      documentNumber: "20304050",
+    });
+
+    expect(writesTo("Contact", "update")).toEqual([
+      { Id: "003-contact", DNI__c: "20304050" },
+    ]);
+    const [recurring] = writesTo("npe03__Recurring_Donation__c", "create");
+    expect(recurring).toMatchObject({
+      Procesador_de_pagos__c: "TuCuota",
+      Crear_oportunidad_para_este_mes__c: true,
+      npsp__Day_of_Month__c: "1",
+      npsp__Status__c: "Active",
+    });
+    expect(recurring).not.toHaveProperty("Crear_oportunidad_mes_en_curso__c");
+  });
+
+  it("closes a one-time alta made after the 20th on the 1st of next month, without a RecordType", async () => {
+    vi.setSystemTime(new Date("2026-12-22T15:00:00Z"));
+    const { createDonationChain } = await loadSalesforce();
+
+    await createDonationChain({
+      contactId: "003-contact",
+      amount: 5000,
+      frequency: "Única vez",
+      paymentMethodToken: cardToken,
+      documentNumber: "20304050",
+    });
+
+    expect(salesforce.queries.some((soql) => soql.includes("FROM RecordType"))).toBe(false);
+    const [opportunity] = writesTo("Opportunity", "create");
+    expect(opportunity).toMatchObject({
+      StageName: "Pledged",
+      CloseDate: "2027-01-01",
+      procesador_de_pagos__c: "TuCuota",
+    });
+    expect(opportunity).not.toHaveProperty("CUIT__c");
+    expect(opportunity).not.toHaveProperty("RecordTypeId");
+  });
+});
+
 describe("explicit org preset", () => {
   it("writes the given preset's fields even when SF_ORG_PRESET points to another org", async () => {
     orgPreset = "default";
