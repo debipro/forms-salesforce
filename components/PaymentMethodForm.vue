@@ -85,17 +85,10 @@ onMounted(() => {
     // for tests / offline preview.
     defaultType: "card",
     strict: true,
-    methods: {
-      // We capture cards for recurring debit, so the gateway only needs the
-      // card number — expiration and CVV are not used and would otherwise
-      // get auto-detected as `"optional"` from the merchant's
-      // `card.required_fields`. Force `"hidden"` to drop them from the UI
-      // and the tokenization payload entirely.
-      card: {
-        expiration: "hidden",
-        securityCode: "hidden",
-      },
-    },
+    // `expiration` and `securityCode` are intentionally omitted: the SDK
+    // reads `card.required_fields` from `GET /v1/account/payment_methods`
+    // and makes each one required when any enabled gateway needs it
+    // (online card gateways), optional otherwise.
   });
   paymentElement.on("change", (state: DebiElementState) => {
     isEmpty.value = state.empty;
