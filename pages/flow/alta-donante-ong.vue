@@ -12,8 +12,8 @@
  *   Paso 2 — frecuencia y monto (dropdowns), tarjeta o CBU o Mercado Pago,
  *            y DNI.
  *
- * Con Mercado Pago el donante paga en el checkout de Debi/Mercado Pago y
- * vuelve a esta misma página (`?opp=…&session_id=…`). Si la donación es
+ * Con Mercado Pago el donante paga directo en Mercado Pago y vuelve a esta
+ * misma página (`?opp=…&payment_id=…&status=…`). Si la donación es
  * mensual, al volver se le pide tarjeta o CBU para los meses siguientes.
  *
  * Los colores y la tipografía viven solo en este archivo (bloque
@@ -156,14 +156,14 @@ async function onSubmit() {
 
 /**
  * Vuelta de Mercado Pago: Debi redirige a esta misma página con `opp` (que
- * pusimos en la `success_url`) y `session_id`. El servidor verifica el pago
- * con Debi antes de marcar nada.
+ * pusimos en la `return_url`), `payment_id` y `status`. El `status` de la URL
+ * no se usa: el servidor verifica el pago con Debi antes de marcar nada.
  */
 const mercadoPagoReturn = computed(() => {
-  const sessionId = route.query.session_id;
+  const paymentId = route.query.payment_id;
   const opportunityId = route.query.opp;
-  return typeof sessionId === "string" && typeof opportunityId === "string"
-    ? { sessionId, opportunityId }
+  return typeof paymentId === "string" && typeof opportunityId === "string"
+    ? { paymentId, opportunityId }
     : null;
 });
 const mercadoPagoPhase = ref<"confirming" | "recurring" | "done" | "error">(

@@ -15,8 +15,8 @@ import {
 } from "~/server/utils/salesforce";
 import {
   chargeCardInBinaryMode,
-  createMercadoPagoSession,
-  getDebiSession,
+  createMercadoPagoPayment,
+  getDebiPayment,
 } from "~/server/utils/debi";
 import type { DebiPaymentToken } from "~/composables/useDebiClient";
 
@@ -101,12 +101,12 @@ function capitalizeName(value: string): string {
  *        que TuCuota cobra de forma asincrónica.
  *
  *   `stage: "mercadopago"` — mismos pasos 1 y 2; después crea la Opportunity
- *     sin cobrar y una session de Debi solo con Mercado Pago. Devuelve la URL
- *     del checkout. La `success_url` lleva el id de la Opportunity y la
- *     frecuencia; Debi le agrega `session_id`.
+ *     sin cobrar y un pago de Debi con Mercado Pago, sin session. Devuelve la
+ *     URL de Mercado Pago. La `return_url` lleva el id de la Opportunity y la
+ *     frecuencia; Debi le agrega `payment_id` y `status`.
  *
  *   `stage: "mercadopago-confirm"` — al volver de Mercado Pago. Verifica con
- *     Debi que la session esté aprobada, que sea de esta Opportunity y que el
+ *     Debi que el pago esté aprobado, que sea de esta Opportunity y que el
  *     monto coincida, y la pasa a `Closed Won`.
  *
  *   `stage: "mercadopago-recurring"` — mensual pagada con Mercado Pago: con la
@@ -131,13 +131,13 @@ type MercadoPagoBody = DonorFields & { stage: "mercadopago" };
 
 type MercadoPagoConfirmBody = {
   stage: "mercadopago-confirm";
-  sessionId: string;
+  paymentId: string;
   opportunityId: string;
 };
 
 type MercadoPagoRecurringBody = {
   stage: "mercadopago-recurring";
-  sessionId: string;
+  paymentId: string;
   opportunityId: string;
   paymentMethodToken: DebiPaymentToken;
 };
@@ -195,22 +195,23 @@ async function resolveDonor(body: DonorFields): Promise<string> {
 }
 
 /**
- * Solo confía en lo que devuelve Debi: la `success_url` la armó este servidor
- * con la clave secreta, así que el `opp` y `mensual` que trae son nuestros.
+ * Solo confía en lo que devuelve Debi, no en el `status` de la URL: la
+ * `return_url` la armó este servidor con la clave secreta, así que el `opp`
+ * y `mensual` que trae son nuestros.
  */
 async function verifyMercadoPagoReturn(
-  sessionId: string,
+  paymentId: string,
   opportunityId: string,
 ): Promise<{ opportunity: OffsiteOpportunity; monthly: boolean }> {
-  if (!sessionId || !opportunityId) {
+  if (!paymentId || !opportunityId) {
     throw new FlowRequestError("Faltan los datos del pago.", 400);
   }
-  const session = await getDebiSession(sessionId);
-  const returnUrl = new URL(session.success_url);
-  if (returnUrl.searchParams.get("opp") !== opportunityId) {
+  const payment = await getDebiPayment(paymentId);
+  const returnUrl = payment.return_url ? new URL(payment.return_url) : null;
+  if (returnUrl?.searchParams.get("opp") !== opportunityId) {
     throw new FlowRequestError("El pago no corresponde a esta donación.", 409);
   }
-  if (session.resource?.status !== "approved") {
+  if (payment.status !== "approved") {
     throw new FlowRequestError(
       "Tu pago con Mercado Pago todavía no figura aprobado. Si se debitó, escribinos.",
       409,
@@ -221,7 +222,7 @@ async function verifyMercadoPagoReturn(
   if (!opportunity) {
     throw new FlowRequestError("No encontramos tu donación.", 404);
   }
-  if (Number(opportunity.amount) !== Number(session.resource.amount)) {
+  if (Number(opportunity.amount) !== Number(payment.amount)) {
     throw new FlowRequestError(
       "El monto pagado no coincide con la donación. Escribinos.",
       409,
@@ -245,21 +246,22 @@ async function startMercadoPago(event: H3Event, body: MercadoPagoBody) {
     campaign: body.campaign ?? null,
   });
 
-  const successUrl = new URL("/flow/alta-donante-ong", getRequestURL(event).origin);
-  successUrl.searchParams.set("opp", opportunityId);
-  if (monthly) successUrl.searchParams.set("mensual", "1");
+  const returnUrl = new URL("/flow/alta-donante-ong", getRequestURL(event).origin);
+  returnUrl.searchParams.set("opp", opportunityId);
+  if (monthly) returnUrl.searchParams.set("mensual", "1");
 
   const orgName = useRuntimeConfig(event).public.orgName as string;
   try {
-    const session = await createMercadoPagoSession({
+    const checkoutUrl = await createMercadoPagoPayment({
       amount: body.amount,
       description: orgName ? `Donación a ${orgName}` : "Donación",
-      successUrl: successUrl.toString(),
+      returnUrl: returnUrl.toString(),
+      opportunityId,
       customerName: `${firstName} ${lastName}`,
       customerEmail: body.personal.email,
       customerIdentificationNumber: body.dni.trim(),
     });
-    return { checkoutUrl: session.public_uri };
+    return { checkoutUrl };
   } catch (error) {
     await discardOpportunity(opportunityId);
     throw error;
@@ -394,7 +396,7 @@ export default defineEventHandler(async (event) => {
 
     if (body.stage === "mercadopago-confirm") {
       const { opportunity, monthly } = await verifyMercadoPagoReturn(
-        body.sessionId,
+        body.paymentId,
         body.opportunityId,
       );
       if (opportunity.stageName !== MERCADOPAGO_OPPORTUNITY.paidStage) {
@@ -416,7 +418,7 @@ export default defineEventHandler(async (event) => {
         return { error: true, message: "El token de método de pago no es válido." };
       }
       const { opportunity, monthly } = await verifyMercadoPagoReturn(
-        body.sessionId,
+        body.paymentId,
         body.opportunityId,
       );
       if (!monthly || !opportunity.contactId || !opportunity.amount) {

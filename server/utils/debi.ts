@@ -5,9 +5,8 @@ import { FlowRequestError } from "~/server/utils/salesforce";
  * secret key (`DEBI_SECRET_KEY`). Server-side only: the secret key must never
  * reach the browser.
  *
- * Covers the Mercado Pago checkout (create a session limited to Mercado Pago
- * and read it back when the donor returns) and the immediate card charge in
- * binary mode.
+ * Covers the Mercado Pago payment (created with a `return_url`, then read back
+ * when the donor returns) and the immediate card charge in binary mode.
  */
 
 /** A failed Debi request, with the API's validation errors when it sent them. */
@@ -21,16 +20,15 @@ export class DebiRequestError extends FlowRequestError {
   }
 }
 
-export type DebiSession = {
+export type DebiPayment = {
   id: string;
-  amount: number | null;
-  kind: string;
-  public_uri: string;
-  /** Includes the `session_id` Debi appends to the URL we sent. */
-  success_url: string;
-  resource?: {
-    status: string;
-    amount: number;
+  status: string;
+  amount: number;
+  /** The URL we sent; Debi appends `payment_id` and `status` when redirecting. */
+  return_url: string | null;
+  next_action: {
+    type: string;
+    redirect_to_url?: { url: string };
   } | null;
 };
 
@@ -113,41 +111,56 @@ function createCustomer(
 }
 
 /**
- * The checkout page only prefills name and email from an existing customer
- * (`customer_id`); the loose `customer_name` / `customer_email` fields of a
- * session are stored but not shown. So the donor is created as a customer
- * first.
+ * Creates a Mercado Pago payment without a checkout session, so the donor goes
+ * straight to Mercado Pago and back. Returns the Mercado Pago URL. After the
+ * donor pays or leaves, Debi redirects to `returnUrl` with `payment_id` and
+ * `status` added; that status is only a hint, so confirm with `getDebiPayment`.
  */
-export async function createMercadoPagoSession(input: {
+export async function createMercadoPagoPayment(input: DebiCustomerInput & {
   amount: number;
   description: string;
-  successUrl: string;
-  customerName: string;
-  customerEmail: string;
-  customerIdentificationNumber: string;
-}): Promise<DebiSession> {
+  returnUrl: string;
+  opportunityId: string;
+}): Promise<string> {
   const failureMessage =
     "No pudimos iniciar el pago con Mercado Pago. Probá con tarjeta o CBU.";
   const customer = await createCustomer(input, failureMessage);
-  return debiRequest<DebiSession>("/sessions", {
+  const paymentMethod = await debiRequest<{ id: string }>("/payment_methods", {
+    method: "POST",
+    body: { type: "mercadopago", customer_id: customer.id },
+    failureMessage,
+  });
+  const payment = await debiRequest<DebiPayment>("/payments", {
     method: "POST",
     body: {
-      kind: "payment",
+      customer_id: customer.id,
+      payment_method_id: paymentMethod.id,
       amount: input.amount,
       description: input.description,
-      success_url: input.successUrl,
-      customer_id: customer.id,
-      payment_method_types: ["mercadopago"],
+      return_url: input.returnUrl,
+      metadata: {
+        salesforce_object: "Opportunity",
+        salesforce_record_id: input.opportunityId,
+      },
     },
     failureMessage,
   });
+  const checkoutUrl = payment.next_action?.redirect_to_url?.url;
+  if (!checkoutUrl) {
+    console.error("[debi] Mercado Pago payment without redirect", {
+      paymentId: payment.id,
+      status: payment.status,
+    });
+    throw new FlowRequestError(failureMessage, 502);
+  }
+  return checkoutUrl;
 }
 
-export function getDebiSession(sessionId: string): Promise<DebiSession> {
-  if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) {
-    throw new FlowRequestError("La sesión de pago no es válida.", 400);
+export function getDebiPayment(paymentId: string): Promise<DebiPayment> {
+  if (!/^[A-Za-z0-9_-]+$/.test(paymentId)) {
+    throw new FlowRequestError("El pago no es válido.", 400);
   }
-  return debiRequest<DebiSession>(`/sessions/${sessionId}`, {
+  return debiRequest<DebiPayment>(`/payments/${paymentId}`, {
     method: "GET",
     failureMessage:
       "No pudimos confirmar tu pago con Mercado Pago. Si se debitó, escribinos.",
