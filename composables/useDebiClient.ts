@@ -86,8 +86,16 @@ export type DebiConfirmResult =
   | { token: DebiPaymentToken; error?: undefined }
   | { token?: undefined; error: DebiError };
 
+/** The merchant's enabled methods, from `GET /v1/account/payment_methods`. */
+export interface DebiSupportedPaymentMethods {
+  card?: { networks?: string[]; required_fields?: string[] };
+  /** `true`, or the fields CBU needs (e.g. `cuit`); absent when not enabled. */
+  cbu?: boolean | { required_fields?: string[] };
+}
+
 export interface DebiClient {
   elements: (options?: Record<string, unknown>) => DebiElementsFactory;
+  getSupportedPaymentMethods: () => Promise<DebiSupportedPaymentMethods>;
   confirmPaymentMethod: (
     element: DebiElement,
     options?: { strict?: boolean },

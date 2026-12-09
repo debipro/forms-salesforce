@@ -44,6 +44,7 @@ import PaymentMethodStep, {
 import IdentificationStep, {
   type IdentificationData,
 } from "~/components/steps/IdentificationStep.vue";
+import { useDebiClient } from "~/composables/useDebiClient";
 import { useFlowState } from "~/composables/useFlowState";
 import { transformBirthDateToISO } from "~/composables/formatters";
 
@@ -95,6 +96,23 @@ const successMessage = ref<string | null>(null);
 /** `debi` = tarjeta o CBU con el elemento de Debi; `mercadopago` = checkout de Mercado Pago. */
 const paymentChoice = ref<"debi" | "mercadopago">("debi");
 
+/**
+ * El elemento de Debi solo muestra los medios que la cuenta tiene habilitados,
+ * así que el copy dice "CBU" solo si la cuenta lo acepta.
+ */
+const acceptsCbu = ref(false);
+const debiMethodsLabel = computed(() =>
+  acceptsCbu.value ? "tarjeta o CBU" : "tarjeta",
+);
+onMounted(async () => {
+  try {
+    const methods = await useDebiClient().getSupportedPaymentMethods();
+    acceptsCbu.value = !!methods.cbu;
+  } catch {
+    acceptsCbu.value = false;
+  }
+});
+
 async function postFlow<T>(body: Record<string, unknown>): Promise<T> {
   const res = await $fetch<{ error: boolean; message?: string; data?: T }>(
     "/api/flow/alta-donante-ong",
@@ -124,7 +142,7 @@ function donorFields() {
 async function onSubmit() {
   errorMessage.value = null;
   if (paymentChoice.value === "debi" && !state.value.payment.token) {
-    errorMessage.value = "Completá los datos de tu tarjeta o CBU.";
+    errorMessage.value = `Completá los datos de tu ${debiMethodsLabel.value}.`;
     return;
   }
 
@@ -236,7 +254,7 @@ async function onSaveRecurring() {
             ¡Gracias! Recibimos tu primera donación.
           </p>
           <p class="mt-1 text-sm">
-            Para que tu donación siga todos los meses, dejá tu tarjeta o CBU.
+            Para que tu donación siga todos los meses, dejá tu {{ debiMethodsLabel }}.
             El próximo cobro es el mes que viene.
           </p>
           <div class="ong-payment mt-4">
@@ -244,7 +262,7 @@ async function onSaveRecurring() {
               ref="recurringStepRef"
               v-model="recurringPayment"
               title="Medio de pago"
-              description="Ingresá los datos de tu tarjeta o CBU."
+              :description="`Ingresá los datos de tu ${debiMethodsLabel}.`"
               :disabled="isSubmitting"
             />
           </div>
@@ -324,7 +342,7 @@ async function onSaveRecurring() {
                 :disabled="isSubmitting"
                 @click="paymentChoice = 'debi'"
               >
-                Tarjeta o CBU
+                {{ acceptsCbu ? "Tarjeta o CBU" : "Tarjeta" }}
               </button>
               <button
                 type="button"
@@ -341,14 +359,14 @@ async function onSaveRecurring() {
               v-model="state.payment"
               :step-index="2"
               title="Medio de pago"
-              description="Ingresá los datos de tu tarjeta o CBU."
+              :description="`Ingresá los datos de tu ${debiMethodsLabel}.`"
               :disabled="isSubmitting"
             />
             <p v-else class="mt-3 text-sm text-neutral-700">
               Al tocar "Donar" te llevamos a Mercado Pago para completar el
               pago.
               <template v-if="state.amount.frequency === 'Mensual'">
-                Al volver te vamos a pedir una tarjeta o CBU para los próximos
+                Al volver te vamos a pedir una {{ debiMethodsLabel }} para los próximos
                 meses.
               </template>
             </p>
