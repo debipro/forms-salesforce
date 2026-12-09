@@ -13,7 +13,11 @@ import {
   type AltaPersonal,
   type OffsiteOpportunity,
 } from "~/server/utils/salesforce";
-import { createMercadoPagoSession, getDebiSession } from "~/server/utils/debi";
+import {
+  chargeCardInBinaryMode,
+  createMercadoPagoSession,
+  getDebiSession,
+} from "~/server/utils/debi";
 import type { DebiPaymentToken } from "~/composables/useDebiClient";
 
 /**
@@ -55,6 +59,19 @@ const MERCADOPAGO_OPPORTUNITY = {
 };
 
 /**
+ * Tarjeta cobrada al instante por la API de Debi (`binary_mode`). Como el
+ * cobro ya pasó, la Opportunity no lleva `Plataforma_de_pago__c = TuCuota`:
+ * si la llevara, el Flow de TuCuota la cobraría de nuevo. Si el cobro se
+ * rechaza queda `Closed Lost`, como registro del intento.
+ */
+const IMMEDIATE_CARD_OPPORTUNITY = {
+  fields: {} as Record<string, string>,
+  pendingStage: "Pledged",
+  paidStage: "Closed Won",
+  lostStage: "Closed Lost",
+};
+
+/**
  * Mayúscula inicial en cada palabra y el resto en minúscula, también después
  * de guion o apóstrofo: "maría JOSÉ  o'brien" → "María José O'Brien".
  */
@@ -78,7 +95,10 @@ function capitalizeName(value: string): string {
  *     1. Busca el Contact: ninguno → lo crea; uno → lo actualiza; más de
  *        uno → rechaza (409).
  *     2. Mensual con una Recurring Donation activa → rechaza (409).
- *     3. Payment Method → Recurring Donation (mensual) u Opportunity (única).
+ *     3. Tarjeta: intenta cobrarla al instante con `binary_mode` (ver
+ *        `chargeCardNow`). Si Debi no puede, o es CBU, sigue el paso 4.
+ *     4. Payment Method → Recurring Donation (mensual) u Opportunity (única),
+ *        que TuCuota cobra de forma asincrónica.
  *
  *   `stage: "mercadopago"` — mismos pasos 1 y 2; después crea la Opportunity
  *     sin cobrar y una session de Debi solo con Mercado Pago. Devuelve la URL
@@ -246,6 +266,94 @@ async function startMercadoPago(event: H3Event, body: MercadoPagoBody) {
   }
 }
 
+/**
+ * Intenta cobrar la tarjeta al instante con `binary_mode`. Devuelve `null`
+ * cuando Debi no tiene un gateway que pueda hacerlo: no se creó ningún pago,
+ * así que el alta sigue por el canal de siempre (TuCuota cobra la
+ * Opportunity de forma asincrónica).
+ *
+ *   - Aprobado: la Opportunity queda `Closed Won` y, si es mensual, la
+ *     Recurring Donation arranca el mes que viene (como con Mercado Pago).
+ *   - Rechazado: la Opportunity queda `Closed Lost` y se muestra el error.
+ *   - Otro estado: la Opportunity queda `Pledged` sin TuCuota, para no
+ *     cobrar dos veces; hay que revisarla a mano.
+ */
+async function chargeCardNow(
+  body: FinalizeBody,
+  contactId: string,
+): Promise<Record<string, unknown> | null> {
+  const monthly = body.frequency === "Mensual";
+  const firstName = capitalizeName(body.personal.firstName);
+  const lastName = capitalizeName(body.personal.lastName);
+
+  const opportunityId = await createOffsiteOpportunity({
+    contactId,
+    amount: body.amount,
+    name: `${firstName} ${lastName} - Donación con tarjeta`,
+    stageName: IMMEDIATE_CARD_OPPORTUNITY.pendingStage,
+    fields: IMMEDIATE_CARD_OPPORTUNITY.fields,
+    campaign: body.campaign ?? null,
+  });
+
+  const orgName = useRuntimeConfig().public.orgName as string;
+  let charge: Awaited<ReturnType<typeof chargeCardInBinaryMode>>;
+  try {
+    charge = await chargeCardInBinaryMode({
+      paymentMethodId: body.paymentMethodToken.id,
+      amount: body.amount,
+      description: orgName ? `Donación a ${orgName}` : "Donación",
+      opportunityId,
+      customerName: `${firstName} ${lastName}`,
+      customerEmail: body.personal.email,
+      customerIdentificationNumber: body.dni.trim(),
+    });
+  } catch (error) {
+    await discardOpportunity(opportunityId);
+    throw error;
+  }
+
+  if (charge.outcome === "unsupported") {
+    await discardOpportunity(opportunityId);
+    return null;
+  }
+
+  if (charge.outcome === "rejected") {
+    await setOpportunityStage(opportunityId, IMMEDIATE_CARD_OPPORTUNITY.lostStage);
+    throw new FlowRequestError(
+      charge.responseMessage
+        ? `Tu tarjeta fue rechazada: ${charge.responseMessage}`
+        : "Tu tarjeta fue rechazada. Probá con otra tarjeta o con tu CBU.",
+      402,
+    );
+  }
+
+  if (charge.outcome === "other") {
+    console.error("[alta-donante-ong] unexpected binary payment status", {
+      paymentId: charge.paymentId,
+      status: charge.status,
+      opportunityId,
+    });
+    throw new FlowRequestError(
+      "Estamos confirmando tu pago. Si se debitó, escribinos.",
+      409,
+    );
+  }
+
+  await setOpportunityStage(opportunityId, IMMEDIATE_CARD_OPPORTUNITY.paidStage);
+  if (!monthly) {
+    return { opportunityId, paymentId: charge.paymentId };
+  }
+  const recurring = await createDonationChain({
+    contactId,
+    amount: body.amount,
+    frequency: "Mensual",
+    paymentMethodToken: body.paymentMethodToken,
+    recurringStartDate: firstDayOfNextMonth(),
+    schema: CRUZ_ROJA_SCHEMA,
+  });
+  return { opportunityId, paymentId: charge.paymentId, recurring };
+}
+
 export default defineEventHandler(async (event) => {
   try {
     const body = await readBody<AltaBody>(event);
@@ -264,6 +372,10 @@ export default defineEventHandler(async (event) => {
         return { error: true, message: "El token de método de pago no es válido." };
       }
       const contactId = await resolveDonor(body);
+      if (body.paymentMethodToken.type === "card") {
+        const charged = await chargeCardNow(body, contactId);
+        if (charged) return { error: false, data: charged };
+      }
       const result = await createDonationChain({
         contactId,
         amount: body.amount,

@@ -5,9 +5,21 @@ import { FlowRequestError } from "~/server/utils/salesforce";
  * secret key (`DEBI_SECRET_KEY`). Server-side only: the secret key must never
  * reach the browser.
  *
- * Only what the Mercado Pago checkout needs: create a payment session limited
- * to Mercado Pago, and read it back when the donor returns.
+ * Covers the Mercado Pago checkout (create a session limited to Mercado Pago
+ * and read it back when the donor returns) and the immediate card charge in
+ * binary mode.
  */
+
+/** A failed Debi request, with the API's validation errors when it sent them. */
+export class DebiRequestError extends FlowRequestError {
+  constructor(
+    message: string,
+    readonly debiStatus: number,
+    readonly errors: Record<string, string[]>,
+  ) {
+    super(message, 502);
+  }
+}
 
 export type DebiSession = {
   id: string;
@@ -70,9 +82,34 @@ async function debiRequest<T>(
       message: json?.message,
       errors: json?.errors,
     });
-    throw new FlowRequestError(init.failureMessage, 502);
+    throw new DebiRequestError(
+      init.failureMessage,
+      response.status,
+      json?.errors ?? {},
+    );
   }
   return json.data;
+}
+
+type DebiCustomerInput = {
+  customerName: string;
+  customerEmail: string;
+  customerIdentificationNumber: string;
+};
+
+function createCustomer(
+  input: DebiCustomerInput,
+  failureMessage: string,
+): Promise<{ id: string }> {
+  return debiRequest<{ id: string }>("/customers", {
+    method: "POST",
+    body: {
+      name: input.customerName,
+      email: input.customerEmail,
+      identification_number: input.customerIdentificationNumber,
+    },
+    failureMessage,
+  });
 }
 
 /**
@@ -91,15 +128,7 @@ export async function createMercadoPagoSession(input: {
 }): Promise<DebiSession> {
   const failureMessage =
     "No pudimos iniciar el pago con Mercado Pago. Probá con tarjeta o CBU.";
-  const customer = await debiRequest<{ id: string }>("/customers", {
-    method: "POST",
-    body: {
-      name: input.customerName,
-      email: input.customerEmail,
-      identification_number: input.customerIdentificationNumber,
-    },
-    failureMessage,
-  });
+  const customer = await createCustomer(input, failureMessage);
   return debiRequest<DebiSession>("/sessions", {
     method: "POST",
     body: {
@@ -123,4 +152,74 @@ export function getDebiSession(sessionId: string): Promise<DebiSession> {
     failureMessage:
       "No pudimos confirmar tu pago con Mercado Pago. Si se debitó, escribinos.",
   });
+}
+
+export type BinaryCardCharge =
+  | { outcome: "unsupported" }
+  | { outcome: "approved" | "rejected" | "other"; paymentId: string; status: string; responseMessage: string | null };
+
+/**
+ * Charges a tokenized card right away with `binary_mode: true`, so Debi
+ * answers approved or rejected in the same request.
+ *
+ * `unsupported` means Debi has no gateway that can do it: the account does
+ * not support binary mode (422 on `binary_mode`) or no binary gateway takes
+ * this card (422 on `payment_method_id`, "Cannot find gateway for …"). No
+ * payment was created, so the caller can fall back to the regular channel.
+ *
+ * The payment method is not attached to the new customer, so the TuCuota
+ * package can still attach it to its own customer later.
+ */
+export async function chargeCardInBinaryMode(input: DebiCustomerInput & {
+  paymentMethodId: string;
+  amount: number;
+  description: string;
+  opportunityId: string;
+}): Promise<BinaryCardCharge> {
+  const failureMessage =
+    "No pudimos procesar el pago con tu tarjeta. Intentá de nuevo.";
+  const customer = await createCustomer(input, failureMessage);
+  try {
+    const payment = await debiRequest<{
+      id: string;
+      status: string;
+      response_message: string | null;
+    }>("/payments", {
+      method: "POST",
+      body: {
+        customer_id: customer.id,
+        payment_method_id: input.paymentMethodId,
+        amount: input.amount,
+        description: input.description,
+        binary_mode: true,
+        metadata: {
+          salesforce_object: "Opportunity",
+          salesforce_record_id: input.opportunityId,
+        },
+      },
+      failureMessage,
+    });
+    const outcome =
+      payment.status === "approved" || payment.status === "rejected"
+        ? payment.status
+        : "other";
+    return {
+      outcome,
+      paymentId: payment.id,
+      status: payment.status,
+      responseMessage: payment.response_message,
+    };
+  } catch (error) {
+    if (
+      error instanceof DebiRequestError &&
+      error.debiStatus === 422 &&
+      (error.errors.binary_mode ||
+        error.errors.payment_method_id?.some((message) =>
+          message.startsWith("Cannot find gateway"),
+        ))
+    ) {
+      return { outcome: "unsupported" };
+    }
+    throw error;
+  }
 }
